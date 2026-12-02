@@ -45,6 +45,14 @@
   let clientId = getSetting('clientId') || randomId();
   setSetting('clientId', clientId);
   let identity = null;
+  // Agent dashboard: rule agents read the loaded notes; nothing is written unless a person approves a proposal.
+  const agentLib = window.BoardAgents;
+  const agentStore = { get: name => getSetting(name), set: (name, value) => setSetting(name, value) };
+  let agentRun = null,
+    agentSev = 'all',
+    agentPick = 'all';
+  // 서버 공유: agent_setup.sql 이 설치된 보드에서만 켜집니다. 없으면 이 기기 저장 모드로 그대로 동작합니다.
+  const agentRemote = { mode: 'unknown', reports: [], states: new Map(), at: 0, busy: null, retryAfter: 0, error: '' };
   // Author proof (router board only): registry of public keys maintained by the administrator, and this browser's signing key.
   const signing = !!cfg.signing && !!window.BoardSigning;
   let registry = new Map(),
@@ -143,6 +151,7 @@
           }).format(new Date()) +
           ' · 15초마다 갱신';
         render();
+        syncAgentRemote();
       } catch (error) {
         if (error.code === 'NOT_MEMBER') {
           events = new Map();
@@ -290,6 +299,13 @@
     const needCheck = core.equipmentStatus(notes, core.koreanDay(Date.now())).filter(item => item.attention).length;
     $('nav-equipment').textContent = needCheck;
     $('nav-equipment').hidden = !needCheck;
+    const agentAttention = agentView().visible.filter(f => f.severity !== 'info').length;
+    $('nav-agents').textContent = agentLib.plural(agentAttention);
+    $('nav-agents').hidden = !agentAttention;
+    if (view === 'agents') {
+      renderAgents();
+      return;
+    }
     if (view === 'equipment') {
       renderEquipment();
       return;
@@ -2002,6 +2018,344 @@
   $('eq-group').onchange = () => renderEquipment();
   $('eq-search').oninput = () => renderEquipment();
 
+  // ===== 에이전트 대시보드 =====
+  async function agentRpc(name, args) {
+    await storage.session();
+    const result = await storage.client.rpc(name, args);
+    if (result.error) throw result.error;
+    return result.data;
+  }
+  // 서버의 에이전트 보고서·숨김/승인 상태를 가져옵니다 (30초에 한 번까지). 실패해도 화면은 계속 동작합니다.
+  function syncAgentRemote(force) {
+    if (!cloud || !synced) return Promise.resolve();
+    const now = Date.now();
+    if (agentRemote.busy) return agentRemote.busy;
+    if (!force && now - agentRemote.at < 30000) return Promise.resolve();
+    if (!force && agentRemote.mode === 'local' && now < agentRemote.retryAfter) return Promise.resolve();
+    agentRemote.busy = (async () => {
+      const before = JSON.stringify([agentRemote.mode, agentRemote.reports, [...agentRemote.states]]);
+      try {
+        const [reports, states] = await Promise.all([agentRpc('serotonin_agent_reports_list'), agentRpc('serotonin_agent_state_list')]);
+        agentRemote.reports = (Array.isArray(reports) ? reports : []).map(agentLib.fromServerRow).filter(Boolean);
+        agentRemote.states = new Map((Array.isArray(states) ? states : []).filter(s => s && typeof s.key === 'string').map(s => [s.key, s]));
+        agentRemote.mode = 'server';
+        agentRemote.error = '';
+      } catch (error) {
+        if (agentLib.isMissingFunction(error)) {
+          agentRemote.mode = 'local';
+          agentRemote.reports = [];
+          agentRemote.states = new Map();
+          agentRemote.retryAfter = Date.now() + 600000;
+          agentRemote.error = '';
+        } else agentRemote.error = String((error && error.message) || error || '').slice(0, 120); // 서버를 쓰던 중이면 마지막 내용을 그대로 보여 줌
+      } finally {
+        agentRemote.at = Date.now();
+        agentRemote.busy = null;
+      }
+      if (before !== JSON.stringify([agentRemote.mode, agentRemote.reports, [...agentRemote.states]])) render();
+    })();
+    return agentRemote.busy;
+  }
+  function agentModeLabel() {
+    if (agentRemote.mode === 'server') return agentRemote.error ? '서버 연결이 불안정해 마지막 내용을 보여 줍니다' : '서버 공유 연결됨 · 숨김·승인이 부서원과 공유됩니다';
+    if (agentRemote.mode === 'local') return '서버 기능이 설치되지 않아 이 기기에만 저장합니다';
+    return '기록이 바뀌면 자동으로 다시 실행';
+  }
+  // 숨김: 서버가 켜져 있으면 부서 전체에, 아니면 이 기기에만. 서버 저장이 실패하면 이 기기에서라도 숨깁니다.
+  async function dismissFinding(key) {
+    const now = Date.now();
+    if (agentRemote.mode !== 'server') {
+      agentLib.dismiss(agentStore, key, now);
+      return render();
+    }
+    agentRemote.states.set(key, { key, state: 'dismissed', until_at: new Date(now + agentLib.SNOOZE_MS).toISOString() });
+    render();
+    try {
+      await agentRpc('serotonin_agent_state_set', { p_key: key, p_state: 'dismissed' });
+    } catch {
+      agentRemote.states.delete(key);
+      agentLib.dismiss(agentStore, key, now);
+      toast('서버에 저장하지 못해 이 기기에서만 숨겼습니다.');
+      render();
+    }
+  }
+  async function clearDismissed() {
+    agentStore.set('agentDismissed', '{}');
+    if (agentRemote.mode === 'server') {
+      try {
+        await agentRpc('serotonin_agent_state_clear');
+        await syncAgentRemote(true);
+      } catch (error) {
+        toast('서버의 숨김을 풀지 못했습니다: ' + error.message);
+      }
+    }
+    render();
+  }
+  function markApproved(key) {
+    if (agentRemote.mode !== 'server') return;
+    agentRemote.states.set(key, { key, state: 'approved', until_at: null });
+    agentRpc('serotonin_agent_state_set', { p_key: key, p_state: 'approved' }).catch(() => {
+      /* 인수인계에는 이미 올라갔으므로, 공유 표시만 실패한 경우입니다. */
+    });
+  }
+  function agentView() {
+    const now = Date.now();
+    if (!synced) return { results: null, all: [], visible: [], hidden: 0, reports: [], dismissed: {}, approved: new Set() };
+    const bucket = Math.floor(now / 300000);
+    if (!agentRun || agentRun.notes !== notes || agentRun.bucket !== bucket) {
+      const results = agentLib.runAll(core, { notes, rotating, now });
+      agentRun = { notes, bucket, results, at: now };
+      agentLib.appendLog(agentStore, results, false, now);
+    }
+    const dismissed = agentLib.loadDismissed(agentStore, now);
+    const approved = new Set();
+    if (agentRemote.mode === 'server')
+      for (const s of agentRemote.states.values()) {
+        if (s.state === 'approved') approved.add(s.key);
+        else if (Date.parse(s.until_at) > now) dismissed[s.key] = Date.parse(s.until_at);
+      }
+    const seen = new Set();
+    // 같은 에이전트의 보고서는 가장 최근 것 하나만. 같은 시각이면 서버 쪽을 우선합니다.
+    const reports = (agentRemote.mode === 'server' ? agentRemote.reports : [])
+      .concat(agentLib.loadReports(agentStore).map(r => ({ ...r, source: 'local' })))
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .filter(r => !seen.has(r.agentId) && seen.add(r.agentId))
+      .map(r => ({ ...r, stale: now - Date.parse(r.createdAt) > 48 * 3600000 }));
+    const all = [];
+    for (const a of agentLib.AGENTS) for (const f of agentRun.results[a.id].findings) all.push({ ...f, agentName: a.name });
+    for (const r of reports) if (!r.stale) for (const f of r.findings) all.push({ ...f, agentName: r.agentName, ai: true });
+    const visible = all.filter(f => !dismissed[f.key]);
+    return { results: agentRun.results, at: agentRun.at, all, visible, hidden: all.length - visible.length, reports, dismissed, approved };
+  }
+  function openHandoverTitles() {
+    return new Set(core.handoverOn(notes, todayKey(), rotating).filter(i => !i.done).map(i => i.note.title));
+  }
+  async function runAgents(manual) {
+    if (view !== 'agents') setView('agents');
+    const button = $('ag-run');
+    button.disabled = true;
+    try {
+      await refresh();
+    } catch {
+      /* Run on what is already loaded when the server cannot be reached. */
+    }
+    agentRun = null;
+    agentView();
+    if (manual && agentRun) agentLib.appendLog(agentStore, agentRun.results, true, Date.now());
+    button.disabled = false;
+    render();
+    if (manual) toast('에이전트를 실행했습니다.');
+  }
+  function openFinding(f) {
+    const go = f.go;
+    if (!go) return;
+    setView(go.view);
+    if (!go.id) return;
+    if (go.view === 'equipment') openEquipmentLog(go.id);
+    else if (notes.find(n => n.id === go.id)?.conflict) showHistory(go.id);
+    else openEditor(go.id);
+  }
+  async function approveProposal(f, button) {
+    if (!f.propose || f.propose.type !== 'handover') return;
+    if (openHandoverTitles().has(f.propose.title)) return toast('이미 인수인계에 올라와 있습니다.');
+    button.disabled = true;
+    const added = await addHandover([f.propose.title], { clearInput: false });
+    if (added) {
+      toast('인수인계에 올렸습니다. 다음 근무조에게 넘어갑니다.');
+      markApproved(f.key);
+    }
+    render();
+  }
+  function agentCard(agent, state, count, picked, onRemove) {
+    const wrap = el('article', 'ag-card' + (picked ? ' is-picked' : '') + (state === 'urgent' ? ' is-urgent' : ''));
+    const main = el('button', 'ag-card-main');
+    main.type = 'button';
+    main.setAttribute('aria-pressed', String(picked));
+    const top = el('span', 'ag-card-top');
+    const icon = el('span', 'ag-icon');
+    icon.innerHTML = '<svg><use href="#i-' + agent.icon + '"/></svg>';
+    top.append(icon, el('span', 'ag-kind ' + agent.kind, agent.kind === 'ai' ? 'AI' : '규칙'));
+    const foot = el('span', 'ag-card-foot');
+    const label = state === 'error' ? '실행 오류' : state === 'stale' ? '48시간 넘은 보고서' : state === 'idle' ? '대기 중' : state === 'ok' ? '이상 없음' : (state === 'urgent' ? '긴급 ' : '확인 ') + count + '건';
+    foot.append(el('span', 'ag-dot ' + state), label);
+    main.append(top, el('strong', '', agent.name), el('span', 'ag-job', agent.job), el('span', 'ag-scope', '읽는 범위 · ' + agent.scope), foot);
+    main.onclick = () => {
+      agentPick = picked ? 'all' : agent.id;
+      renderAgents();
+    };
+    wrap.append(main);
+    if (onRemove) {
+      const remove = el('button', 'ag-remove', '×');
+      remove.type = 'button';
+      remove.title = '이 보고서 지우기';
+      remove.setAttribute('aria-label', agent.name + ' 보고서 지우기');
+      remove.onclick = onRemove;
+      wrap.append(remove);
+    }
+    return wrap;
+  }
+  function renderAgents() {
+    const data = agentView();
+    const count = sev => data.visible.filter(f => f.severity === sev).length;
+    const aiCount = data.reports.length;
+    $('ag-meta').textContent = data.results
+      ? '마지막 실행 ' + timeLabel(new Date(data.at).toISOString()) + ' · 규칙 에이전트 ' + agentLib.AGENTS.length + '개' + (aiCount ? ' · AI 보고서 ' + aiCount + '개' : '') + ' · ' + agentModeLabel()
+      : '공유 저장에 연결되면 에이전트가 기록을 읽기 시작합니다.';
+    const stats = [
+      ['긴급', count('urgent'), '바로 확인할 일', count('urgent') > 0],
+      ['확인 필요', count('warn'), '오늘 안에 볼 일', false],
+      ['참고', count('info'), '알아 두면 좋은 일', false],
+      ['에이전트', agentLib.AGENTS.length + aiCount, aiCount ? '규칙 ' + agentLib.AGENTS.length + ' · AI ' + aiCount : '규칙 기반', false],
+    ];
+    $('ag-stats').replaceChildren(
+      ...stats.map(([name, value, note, alert]) => {
+        const box = el('div', 'eq-stat' + (alert ? ' alert' : ''));
+        box.append(el('span', '', name), el('strong', '', String(value)), el('small', '', note));
+        return box;
+      }),
+    );
+    const brief = data.results && data.results.duty.brief;
+    $('ag-brief').hidden = !brief;
+    if (brief) {
+      $('ag-brief-text').textContent = brief;
+      $('ag-brief-who').textContent = deptName ? '· ' + deptName : '';
+      $('ag-brief-copy').onclick = () => copyText(brief, '브리핑을 복사했습니다.');
+    }
+    const cards = agentLib.AGENTS.map(agent => {
+      const r = data.results && data.results[agent.id];
+      const list = r ? data.visible.filter(f => f.agent === agent.id) : [];
+      const urgent = list.filter(f => f.severity === 'urgent').length;
+      const warn = list.filter(f => f.severity === 'warn').length;
+      const state = !r ? 'idle' : r.error ? 'error' : urgent ? 'urgent' : warn ? 'warn' : 'ok';
+      return agentCard(agent, state, urgent || warn, agentPick === agent.id);
+    });
+    for (const rep of data.reports) {
+      const agent = { id: rep.agentId, name: rep.agentName, kind: 'ai', icon: 'agent', scope: rep.source === 'server' ? '부서 공유 보고서' : '이 기기에 가져온 보고서', job: (rep.summary || 'AI 에이전트 보고서') + ' · ' + timeLabel(rep.createdAt) + (rep.model ? ' · ' + rep.model : '') };
+      const list = data.visible.filter(f => f.agent === rep.agentId);
+      const urgent = list.filter(f => f.severity === 'urgent').length;
+      const warn = list.filter(f => f.severity === 'warn').length;
+      const state = rep.stale ? 'stale' : urgent ? 'urgent' : warn ? 'warn' : 'ok';
+      cards.push(
+        agentCard(agent, state, urgent || warn, agentPick === rep.agentId, rep.source === 'server' ? null : () => {
+          agentLib.removeReport(agentStore, rep.agentId, rep.createdAt);
+          if (agentPick === rep.agentId) agentPick = 'all';
+          toast('보고서를 지웠습니다.');
+          render();
+        }),
+      );
+    }
+    $('ag-roster').replaceChildren(...cards);
+    document.querySelectorAll('[data-agsev]').forEach(b => b.classList.toggle('active', b.dataset.agsev === agentSev));
+    const proposed = openHandoverTitles();
+    const shown = data.visible.filter(f => (agentSev === 'all' || f.severity === agentSev) && (agentPick === 'all' || f.agent === agentPick));
+    $('ag-feed-count').textContent = shown.length;
+    const rows = shown.map(f => {
+      const li = el('li', 'ag-item sev-' + f.severity);
+      li.append(el('span', 'ag-sev', agentLib.SEVERITY_LABEL[f.severity]));
+      const body = el('div', 'ag-item-main');
+      body.append(el('strong', '', f.title));
+      if (f.detail) body.append(el('p', '', f.detail));
+      body.append(el('small', '', f.agentName));
+      const actions = el('div', 'ag-item-actions');
+      if (f.go) {
+        const open = el('button', 'secondary', '보기');
+        open.type = 'button';
+        open.onclick = () => openFinding(f);
+        actions.append(open);
+      }
+      if (f.propose) {
+        if (proposed.has(f.propose.title) || data.approved.has(f.key)) actions.append(el('span', 'ag-done', '인수인계 등록됨'));
+        else {
+          const approve = el('button', 'primary', '승인 · 인수인계로');
+          approve.type = 'button';
+          approve.title = '"' + f.propose.title + '" 항목을 오늘 인수인계에 추가합니다';
+          approve.onclick = () => approveProposal(f, approve);
+          actions.append(approve);
+        }
+      }
+      const hide = el('button', 'text-button', '24시간 숨김');
+      hide.type = 'button';
+      hide.onclick = () => dismissFinding(f.key);
+      actions.append(hide);
+      li.append(body, actions);
+      return li;
+    });
+    if (!rows.length) {
+      const empty = el('li', 'ag-empty', !data.results ? '공유 저장에 연결하면 결과가 여기에 나타납니다.' : data.visible.length ? '이 조건에 맞는 항목이 없습니다.' : '지금 확인할 일이 없습니다. 에이전트가 계속 지켜보고 있습니다.');
+      rows.push(empty);
+    }
+    $('ag-feed').replaceChildren(...rows);
+    const foot = $('ag-foot');
+    foot.replaceChildren(document.createTextNode('에이전트는 기록을 읽기만 합니다. [승인]을 눌러야만 인수인계 항목이 추가되고, 숨긴 항목은 24시간 뒤 다시 나타납니다.'));
+    if (data.hidden) {
+      const back = el('button', 'text-button', '숨긴 ' + data.hidden + '건 다시 보기');
+      back.type = 'button';
+      back.onclick = () => clearDismissed();
+      foot.append(' ', back);
+    }
+    const log = agentLib.loadLog(agentStore).slice(0, 15);
+    const names = Object.fromEntries(agentLib.AGENTS.map(a => [a.id, a.name]));
+    $('ag-log').replaceChildren(
+      ...(log.length
+        ? log.map(e => {
+            const li = el('li', 'ag-log-row');
+            const sum = e.error ? '오류: ' + e.error : e.urgent + e.warn + e.info === 0 ? '이상 없음' : '긴급 ' + e.urgent + ' · 확인 ' + e.warn + ' · 참고 ' + e.info;
+            li.append(el('time', '', absoluteTime(e.at)), el('strong', '', names[e.agent] || e.agent), el('span', '', sum), el('small', '', e.manual ? '직접 실행' : '자동'));
+            return li;
+          })
+        : [el('li', 'ag-empty', '아직 실행 기록이 없습니다.')]),
+    );
+  }
+  function showAgentMessage(text, success) {
+    showMessage('ag-message', text, success);
+  }
+  $('ag-run').onclick = () => runAgents(true);
+  $('ag-import').onclick = () => {
+    $('ag-message').hidden = true;
+    $('ag-share-row').hidden = agentRemote.mode !== 'server';
+    $('ag-dialog').showModal();
+  };
+  $('ag-close').onclick = $('ag-cancel').onclick = () => $('ag-dialog').close();
+  $('ag-file').onchange = async event => {
+    const file = event.target.files[0];
+    if (!file) return;
+    if (file.size > 300000) return showAgentMessage('보고서 파일이 너무 큽니다 (300KB 이하).');
+    $('ag-text').value = await file.text();
+  };
+  $('ag-load').onclick = async () => {
+    const text = $('ag-text').value.trim();
+    if (!text) return showAgentMessage('보고서 내용을 붙여 넣거나 파일을 선택해 주세요.');
+    const parsed = agentLib.parseReport(text);
+    if (parsed.error) return showAgentMessage(parsed.error);
+    const share = agentRemote.mode === 'server' && $('ag-share').checked;
+    const button = $('ag-load');
+    button.disabled = true;
+    let note = '';
+    let ok = true;
+    try {
+      if (share) {
+        const result = await agentRpc('serotonin_agent_report_submit', { p_report: JSON.parse(text) });
+        note = result && result.stored === false ? ' 같은 보고서가 이미 공유되어 있습니다.' : ' 부서원과 공유했습니다.';
+        await syncAgentRemote(true);
+      } else agentLib.saveReport(agentStore, parsed.report);
+    } catch (error) {
+      agentLib.saveReport(agentStore, parsed.report);
+      ok = false;
+      note = ' 서버 공유에는 실패해(' + String((error && error.message) || error).slice(0, 80) + ') 이 기기에만 저장했습니다.';
+    }
+    button.disabled = false;
+    $('ag-text').value = '';
+    $('ag-file').value = '';
+    showAgentMessage(parsed.report.agentName + ' 보고서를 가져왔습니다 (발견 ' + parsed.report.findings.length + '건).' + note, ok);
+    render();
+  };
+  document.querySelectorAll('[data-agsev]').forEach(
+    b =>
+      (b.onclick = () => {
+        agentSev = b.dataset.agsev;
+        renderAgents();
+      }),
+  );
   function setView(next) {
     view = next;
     document.querySelectorAll('[data-view]').forEach(b => b.classList.toggle('active', b.dataset.view === view));
@@ -2020,13 +2374,17 @@
                   ? '파일'
                   : view === 'equipment'
                     ? '장비 점검'
-                    : view;
+                    : view === 'agents'
+                      ? '에이전트'
+                      : view;
     $('breadcrumb-view').textContent = name;
     $('page-title').textContent = view === 'all' ? '오늘의 기록을, 함께.' : name;
     $('page-subtitle').textContent =
       view === 'all'
         ? '인수인계부터 작은 업무 메모까지. 한곳에 남기고 함께 확인하세요.'
-        : view === 'files'
+        : view === 'agents'
+          ? '에이전트가 보드 기록을 읽고 확인할 일을 골라 줍니다. 기록을 바꾸는 일은 사람이 승인할 때만 이뤄집니다.'
+          : view === 'files'
           ? '같은 부서원끼리 주고받는 임시 파일함입니다. 올린 파일은 최대 7일 뒤 자동으로 삭제됩니다.'
           : view === 'equipment'
             ? '소방장비 목록을 관리하고 점검 결과를 쌓아 갑니다. 점검 주기가 지난 장비는 먼저 보여 드립니다.'
@@ -2043,14 +2401,19 @@
     const calendar = view === 'calendar',
       handover = view === 'handover',
       files = view === 'files',
-      equipment = view === 'equipment';
+      equipment = view === 'equipment',
+      agentsView = view === 'agents';
+    $('agents-section').hidden = !agentsView;
+    $('new-note').style.display = agentsView ? 'none' : '';
     $('calendar-section').hidden = !calendar;
     $('handover-section').hidden = !handover;
     $('files-section').hidden = !files;
     $('equipment-section').hidden = !equipment;
-    $('board-section').hidden = calendar || handover || files || equipment;
-    $('stats').hidden = calendar || handover || files || equipment;
-    $('new-note').lastChild.textContent = calendar
+    $('board-section').hidden = calendar || handover || files || equipment || agentsView;
+    $('stats').hidden = calendar || handover || files || equipment || agentsView;
+    $('new-note').lastChild.textContent = agentsView
+      ? '지금 실행'
+      : calendar
       ? '일정 추가'
       : handover
         ? '항목 추가'
@@ -2252,7 +2615,9 @@
     render();
   };
   $('new-note').onclick = () =>
-    view === 'calendar'
+    view === 'agents'
+      ? runAgents(true)
+      : view === 'calendar'
       ? openEditor(undefined, { schedule: true, date: selectedDay })
       : view === 'handover'
         ? $('ho-input').focus()

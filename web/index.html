@@ -7,12 +7,13 @@
   <meta name="referrer" content="strict-origin">
   <title>소방 업무 보드 · Serotonin</title>
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="style.css?v=0.1.1">
-  <script src="config.js?v=0.1.1" defer></script>
-  <script src="core.js?v=0.1.1" defer></script>
-  <script src="storage.js?v=0.2.0" defer></script>
-  <script src="export.js?v=0.1.1" defer></script>
-  <script src="app.js?v=0.1.1" defer></script>
+  <link rel="stylesheet" href="style.css?v=0.14.0">
+  <script src="config.js?v=0.14.0" defer></script>
+  <script src="core.js?v=0.14.0" defer></script>
+  <script src="agents.js?v=0.14.0" defer></script>
+  <script src="storage.js?v=0.14.0" defer></script>
+  <script src="export.js?v=0.14.0" defer></script>
+  <script src="app.js?v=0.14.0" defer></script>
 </head>
 <body>
 <svg class="sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
@@ -35,6 +36,7 @@
   <symbol id="i-calendar" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="17" rx="3"/><path d="M3 9h18M8 2v4M16 2v4"/></symbol>
   <symbol id="i-chevron-left" viewBox="0 0 24 24"><path d="m15 5-7 7 7 7"/></symbol>
   <symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+  <symbol id="i-agent" viewBox="0 0 24 24"><rect x="4" y="8" width="16" height="12" rx="4"/><path d="M12 8V4m0 0h.01M9 13.5v.01M15 13.5v.01M9.5 17h5M2 13v3M22 13v3"/></symbol>
   <symbol id="i-tool" viewBox="0 0 24 24"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.1L3 17.7 6.3 21l6.3-6.3a4 4 0 0 0 5.1-5.4l-2.6 2.6-2.4-.6-.6-2.4z"/></symbol>
 </svg>
 <div class="shell">
@@ -43,6 +45,7 @@
     <div class="workspace-label">WORKSPACE <span class="tiny-dot"></span></div>
     <div class="workspace"><span class="workspace-icon">119</span><div>소방 업무 보드<small>공유기 · SSD 시험 운영</small></div></div>
     <nav aria-label="보드 메뉴">
+      <button class="nav-item" data-view="agents"><svg><use href="#i-agent"/></svg>에이전트<span class="nav-count" id="nav-agents" hidden>0</span></button>
       <button class="nav-item" data-view="calendar"><svg><use href="#i-calendar"/></svg>근무 달력</button>
       <button class="nav-item" data-view="handover"><svg><use href="#i-check"/></svg>인수인계<span class="nav-count" id="nav-handover" hidden>0</span></button>
       <button class="nav-item" data-view="equipment"><svg><use href="#i-tool"/></svg>장비 점검<span class="nav-count" id="nav-equipment" hidden>0</span></button>
@@ -72,6 +75,32 @@
         <div class="stat"><span class="stat-icon amber"><svg><use href="#i-clock"/></svg></span><div><span>진행할 업무</span><strong id="stat-open">0</strong></div><small>확인이 필요한 일</small></div>
         <div class="stat"><span class="stat-icon mint"><svg><use href="#i-check"/></svg></span><div><span>완료한 업무</span><strong id="stat-done">0</strong></div><small>하나씩 마무리해요</small></div>
         <div class="stat"><span class="stat-icon lilac"><svg><use href="#i-pin"/></svg></span><div><span>중요 메모</span><strong id="stat-pinned">0</strong></div><small>놓치지 않을 내용</small></div>
+      </section>
+      <section class="agents-section" id="agents-section" aria-label="에이전트 대시보드" hidden>
+        <div class="ag-head">
+          <p class="ag-meta" id="ag-meta" aria-live="polite"></p>
+          <div class="ag-head-actions">
+            <button class="secondary" type="button" id="ag-import"><svg><use href="#i-upload"/></svg>AI 보고서 가져오기</button>
+            <button class="primary" type="button" id="ag-run"><svg><use href="#i-refresh"/></svg>지금 실행</button>
+          </div>
+        </div>
+        <div class="eq-stats" id="ag-stats"></div>
+        <div class="ag-brief" id="ag-brief" hidden>
+          <div class="ag-brief-head"><h3>오늘의 근무 브리핑 <small id="ag-brief-who"></small></h3><button class="text-button" type="button" id="ag-brief-copy">복사</button></div>
+          <pre id="ag-brief-text"></pre>
+        </div>
+        <h3 class="ag-title">에이전트 <small>카드를 누르면 그 에이전트의 발견만 모아 봅니다</small></h3>
+        <div class="ag-roster" id="ag-roster"></div>
+        <div class="ag-feed-head">
+          <h3 class="ag-title">지금 확인할 일 <span class="ho-badge" id="ag-feed-count">0</span></h3>
+          <div class="tabs" role="group" aria-label="중요도">
+            <button class="tab active" type="button" data-agsev="all">전체</button><button class="tab" type="button" data-agsev="urgent">긴급</button><button class="tab" type="button" data-agsev="warn">확인</button><button class="tab" type="button" data-agsev="info">참고</button>
+          </div>
+        </div>
+        <ul class="ag-feed" id="ag-feed" aria-live="polite"></ul>
+        <p class="ag-foot" id="ag-foot"></p>
+        <h3 class="ag-title">실행 기록 <small>결과가 달라졌을 때와 직접 실행했을 때만 남깁니다 · 이 기기에 저장</small></h3>
+        <ul class="ag-log" id="ag-log"></ul>
       </section>
       <section class="files-section" id="files-section" aria-label="파일 주고받기" hidden>
         <div class="file-drop" id="file-drop">
@@ -210,6 +239,15 @@
   <p class="form-message" id="settings-result" role="status" hidden></p>
   <div class="pilot-notice"><strong>현재는 내부망 시험용입니다.</strong><p>표시 이름은 본인 인증이 아닙니다. 자체 회원가입과 계정별 권한은 아직 구현되지 않았습니다. 현재 URL 서비스에는 열람 인증이 꺼져 있으므로 민감한 업무자료를 입력하지 마세요.</p></div>
   <div class="settings-links"><a href="../index.html" id="comparison-link" hidden>두 버전 비교</a><button class="text-button" id="export-backup">기록 내려받기</button><button class="text-button" id="cache-clear">이 기기에 저장된 기록 지우기</button><button class="text-button" id="cache-refull">서버에서 전부 다시 받기</button></div>
+</dialog>
+<dialog id="ag-dialog" class="settings-dialog">
+  <div class="dialog-heading"><div><p class="eyebrow">AI AGENT REPORT</p><h2>AI 에이전트 보고서 가져오기</h2></div><button class="close-button" type="button" id="ag-close" aria-label="닫기">×</button></div>
+  <p class="settings-intro">Claude 같은 AI 에이전트가 만든 보고서(JSON)를 붙여 넣거나 파일로 불러옵니다. 서버 공유를 끄면 이 기기에만 저장됩니다. 어느 쪽이든 보드 기록은 바꾸지 않습니다. 형식은 <strong>에이전트_연동_안내.md</strong>를 보세요.</p>
+  <label>보고서 파일<input type="file" id="ag-file" accept=".json,application/json"></label>
+  <label>또는 내용 붙여 넣기<textarea id="ag-text" rows="9" placeholder='{"schema":1,"agent":{"name":"…"},"createdAt":"…","findings":[…]}' spellcheck="false"></textarea></label>
+  <label class="checkbox-label" id="ag-share-row" hidden><input type="checkbox" id="ag-share" checked>부서원과 공유 (서버에 저장 · 같은 부서원 모두에게 보임)</label>
+  <p class="form-message" id="ag-message" role="status" hidden></p>
+  <div class="dialog-actions"><span class="action-spacer"></span><button type="button" class="secondary" id="ag-cancel">닫기</button><button type="button" class="primary" id="ag-load">가져오기</button></div>
 </dialog>
 <dialog id="eq-dialog" class="settings-dialog">
   <form id="eq-form" method="dialog" autocomplete="off">
